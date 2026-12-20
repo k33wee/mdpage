@@ -5,6 +5,8 @@
 //! ones of shields.io, a picture in any format — each fitted into a rectangle
 //! of cells, as PNG bytes on stdout.
 
+mod render;
+
 use std::io::{Read, Write};
 
 use anyhow::{Context, Result, bail};
@@ -86,6 +88,37 @@ enum Command {
         /// A width asked for by the document, in pixels
         #[arg(long)]
         width: Option<u32>,
+    },
+    /// The whole page of a Markdown file: PNG pieces of `rows-per-piece` rows,
+    /// the lines of every row (for the buffer under it), in `out-1.png`…,
+    /// `out.txt` and `out.meta`
+    Render {
+        /// The Markdown file
+        file: String,
+        /// Columns of the page
+        #[arg(long)]
+        cols: u32,
+        /// Rows of every piece
+        #[arg(long, default_value_t = 200)]
+        rows_per_piece: u32,
+        /// The size of a terminal cell, in pixels
+        #[arg(long)]
+        cell: Cell,
+        /// The path prefix of the pieces, of the lines and of the meta
+        #[arg(long)]
+        out: String,
+        /// The family of the font of the text (a sans, as on a page)
+        #[arg(long, default_value = "DejaVu Sans")]
+        font: String,
+        /// The family of the font of code (that of the terminal)
+        #[arg(long, default_value = "DejaVu Sans Mono")]
+        mono: String,
+        /// The colour behind the page, `#rrggbb`
+        #[arg(long, default_value = "#0d1117")]
+        background: String,
+        /// The most rows a picture takes
+        #[arg(long, default_value_t = 30)]
+        max_picture_rows: u32,
     },
     /// A heading as GitHub draws it: a bigger font on `rows` cells, a rule
     /// under the first two levels, as wide as the page
@@ -191,6 +224,61 @@ fn run(command: &Command, out: &mut dyn Write) -> Result<()> {
             )?;
             Ok(())
         }
+        Command::Render {
+            file,
+            cols,
+            rows_per_piece,
+            cell,
+            out,
+            font,
+            mono,
+            background,
+            max_picture_rows,
+        } => {
+            let markdown =
+                String::from_utf8(read(file)?).with_context(|| format!("{file}: not UTF-8"))?;
+            let base = std::path::Path::new(file)
+                .parent()
+                .map(|p| p.to_string_lossy().to_string())
+                .unwrap_or_default();
+            let request = render::Request {
+                markdown: &markdown,
+                base: &base,
+                cell: (cell.width, cell.height),
+                cols: *cols,
+                rows_per_piece: *rows_per_piece,
+                font,
+                mono,
+                theme: render::Theme {
+                    background: background.clone(),
+                    ..Default::default()
+                },
+                max_picture_rows: *max_picture_rows,
+            };
+            let page = render::render(&request)?;
+            for (index, piece) in page.pieces.iter().enumerate() {
+                std::fs::write(format!("{out}-{}.png", index + 1), piece)?;
+            }
+            let mut text = String::new();
+            for line in &page.lines {
+                text.push_str(line);
+                text.push('\n');
+            }
+            std::fs::write(format!("{out}.txt"), text)?;
+            std::fs::write(
+                format!("{out}.meta"),
+                format!(
+                    "{} {} {} {} {} {}\n",
+                    page.pieces.len(),
+                    page.rows_per_piece,
+                    page.total_rows,
+                    page.width,
+                    page.cell.0,
+                    page.cell.1
+                ),
+            )?;
+            Ok(())
+        }
         Command::Heading {
             text,
             level,
@@ -232,6 +320,11 @@ fn read(file: &str) -> Result<Vec<u8>> {
 /// A picture of any format as pixels; SVG included.
 fn load(file: &str, cell: Cell) -> Result<DynamicImage> {
     let data = read(file)?;
+    load_bytes(&data, file)
+}
+
+/// The pixels of the bytes of a picture of any format; SVG included.
+fn load_bytes(data: &[u8], file: &str) -> Result<DynamicImage> {
     if is_svg(&data) {
         return svg(&data);
     }
@@ -240,7 +333,6 @@ fn load(file: &str, cell: Cell) -> Result<DynamicImage> {
     // (of a GIF: the first frame)
     let picture =
         image::load_from_memory(&data).with_context(|| format!("{file}: cannot decode"))?;
-    let _ = cell;
     Ok(picture)
 }
 
