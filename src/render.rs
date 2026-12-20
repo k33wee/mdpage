@@ -900,6 +900,11 @@ impl<'a> Painter<'a> {
             for (index, cell) in row.iter().enumerate() {
                 let mut cursor = x + pad;
                 for word in cell {
+                    if word.space {
+                        cursor += px * 0.31;
+                        plain.push(' ');
+                        continue;
+                    }
                     cursor += self.text(cursor, y + px * 1.02, word, px, self.request.theme.text);
                     plain.push_str(&word.text);
                 }
