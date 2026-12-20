@@ -1,0 +1,288 @@
+//! mdpage — the pictures of a Markdown page as PNG of the size of terminal cells.
+//!
+//! A Markdown page drawn by nvim (text in the terminal grid, selectable, scrolled
+//! like any buffer) gets its pictures from here: a logo in SVG, a badge like the
+//! ones of shields.io, a picture in any format — each fitted into a rectangle
+//! of cells, as PNG bytes on stdout.
+
+use std::io::{Read, Write};
+
+use anyhow::{Context, Result, bail};
+use clap::{Parser, ValueEnum};
+use fontdb::{Database, Source};
+use image::{DynamicImage, GenericImageView, imageops::FilterType};
+use resvg::tiny_skia::{Pixmap, Transform};
+use resvg::usvg::{Options, Tree};
+
+/// A size in pixels.
+#[derive(Clone, Copy, Debug)]
+struct Cell {
+    width: u32,
+    height: u32,
+}
+
+impl std::str::FromStr for Cell {
+    type Err = String;
+    fn from_str(text: &str) -> std::result::Result<Self, Self::Err> {
+        let (w, h) = text
+            .split_once(['x', 'X', '*'])
+            .ok_or_else(|| format!("a cell is `WIDTHxHEIGHT` in pixels, not `{text}`"))?;
+        let parse = |t: &str| t.trim().parse::<u32>().map_err(|e| e.to_string());
+        Ok(Cell { width: parse(w)?, height: parse(h)? })
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+enum Kind {
+    /// Fitted into the rectangle, left and top aligned, on a transparent canvas
+    Fit,
+    /// Stretched to the rectangle
+    Fill,
+}
+
+#[derive(Parser)]
+#[command(name = "mdpage", version, about, long_about = None)]
+struct Cli {
+    #[command(subcommand)]
+    command: Command,
+}
+
+#[derive(clap::Subcommand)]
+enum Command {
+    /// A picture (PNG, JPEG, GIF, WebP, SVG…) fitted into `cols`×`rows` cells
+    Picture {
+        /// The file
+        file: String,
+        /// Columns of the rectangle
+        #[arg(long)]
+        cols: u32,
+        /// Rows of the rectangle
+        #[arg(long)]
+        rows: u32,
+        /// The size of a terminal cell, in pixels
+        #[arg(long)]
+        cell: Cell,
+        /// How the picture meets the rectangle
+        #[arg(long, value_enum, default_value_t = Kind::Fit)]
+        kind: Kind,
+    },
+    /// The size a picture wants, in cells, when fitted into `max-cols` columns
+    #[command(name = "picture-size")]
+    PictureSize {
+        /// The file
+        file: String,
+        /// The most columns it may take
+        #[arg(long)]
+        max_cols: u32,
+        /// The most rows it may take
+        #[arg(long)]
+        max_rows: u32,
+        /// The size of a terminal cell, in pixels
+        #[arg(long)]
+        cell: Cell,
+        /// A width asked for by the document, in pixels
+        #[arg(long)]
+        width: Option<u32>,
+    },
+    /// A badge like the ones of shields.io, one cell tall, as wide as its text
+    Badge {
+        /// The left part
+        #[arg(long)]
+        label: String,
+        /// The right part (empty for none)
+        #[arg(long, default_value = "")]
+        message: String,
+        /// The colour of the right part, `#rrggbb`
+        #[arg(long, default_value = "#44cc11")]
+        color: String,
+        /// The colour of the left part, `#rrggbb`
+        #[arg(long, default_value = "#555555")]
+        label_color: String,
+        /// The size of a terminal cell, in pixels
+        #[arg(long)]
+        cell: Cell,
+        /// The family of the font of the terminal
+        #[arg(long, default_value = "DejaVu Sans")]
+        font: String,
+        /// The columns of the text the badge covers (the widest of the two)
+        #[arg(long)]
+        cols: u32,
+    },
+}
+
+fn main() {
+    let cli = Cli::parse();
+    let out = std::io::stdout();
+    let mut out = out.lock();
+    match run(&cli.command, &mut out) {
+        Ok(()) => {}
+        Err(error) => {
+            eprintln!("mdpage: {error:#}");
+            std::process::exit(1);
+        }
+    }
+}
+
+fn run(command: &Command, out: &mut dyn Write) -> Result<()> {
+    match command {
+        Command::Picture { file, cols, rows, cell, kind } => {
+            let width = cols * cell.width;
+            let height = rows * cell.height;
+            let picture = load(file, *cell)?;
+            let pixmap = place(&picture, width, height, *kind == Kind::Fill);
+            write_png(&pixmap, out)
+        }
+        Command::PictureSize { file, max_cols, max_rows, cell, width } => {
+            let picture = load(file, *cell)?;
+            let (iw, ih) = (picture.width() as f64, picture.height() as f64);
+            let wanted = width.map(|w| w as f64).unwrap_or(iw);
+            // as the document asks, never larger than the picture or the room
+            let scale = wanted.min(iw).min(*max_cols as f64 * cell.width as f64) / iw;
+            let (w, h) = (iw * scale, ih * scale);
+            let h = h.min(*max_rows as f64 * cell.height as f64);
+            writeln!(out, "{} {}", (w / cell.width as f64).ceil().max(1.0) as u32, (h / cell.height as f64).ceil().max(1.0) as u32)?;
+            Ok(())
+        }
+        Command::Badge { label, message, color, label_color, cell, font, cols } => {
+            let pixmap = badge(label, message, color, label_color, *cell, font, *cols)?;
+            write_png(&pixmap, out)
+        }
+    }
+}
+
+fn read(file: &str) -> Result<Vec<u8>> {
+    let mut data = Vec::new();
+    if file == "-" {
+        std::io::stdin().read_to_end(&mut data)?;
+    } else {
+        data = std::fs::read(file).with_context(|| format!("cannot read {file}"))?;
+    }
+    Ok(data)
+}
+
+/// A picture of any format as pixels; SVG included.
+fn load(file: &str, cell: Cell) -> Result<DynamicImage> {
+    let data = read(file)?;
+    if is_svg(&data) {
+        return svg(&data);
+    }
+    image::guess_format(&data).with_context(|| format!("{}: the image format could not be determined", file))?;
+    // (of a GIF: the first frame)
+    let picture = image::load_from_memory(&data).with_context(|| format!("{file}: cannot decode"))?;
+    let _ = cell;
+    Ok(picture)
+}
+
+fn is_svg(data: &[u8]) -> bool {
+    let head = String::from_utf8_lossy(&data[..data.len().min(1024)]);
+    head.trim_start().starts_with("<svg") || head.trim_start().starts_with("<?xml") && head.contains("<svg")
+}
+
+fn fonts() -> Database {
+    let mut db = Database::new();
+    db.load_system_fonts();
+    db
+}
+
+fn svg(data: &[u8]) -> Result<DynamicImage> {
+    let mut options = Options::default();
+    options.fontdb = std::sync::Arc::new(fonts());
+    let tree = Tree::from_data(data, &options).context("the SVG cannot be read")?;
+    let size = tree.size();
+    let mut pixmap = Pixmap::new(size.width() as u32, size.height() as u32).context("the SVG has no size")?;
+    resvg::render(&tree, Transform::identity(), &mut pixmap.as_mut());
+    Ok(DynamicImage::ImageRgba8(image::RgbaImage::from_fn(pixmap.width(), pixmap.height(), |x, y| {
+        let p = pixmap.pixel(x, y).unwrap();
+        image::Rgba([p.red(), p.green(), p.blue(), p.alpha()])
+    })))
+}
+
+/// A picture on a transparent canvas of the rectangle.
+fn place(picture: &DynamicImage, width: u32, height: u32, fill: bool) -> Pixmap {
+    let (iw, ih) = picture.dimensions();
+    let (w, h) = if fill || iw == 0 || ih == 0 {
+        (width, height)
+    } else {
+        let scale = (width as f64 / iw as f64).min(height as f64 / ih as f64).min(1.0);
+        (((iw as f64 * scale).round() as u32).max(1), ((ih as f64 * scale).round() as u32).max(1))
+    };
+    let resized = picture.resize_exact(w, h, FilterType::Lanczos3).into_rgba8();
+    let mut canvas = image::RgbaImage::from_pixel(width.max(w), height.max(h), image::Rgba([0, 0, 0, 0]));
+    image::imageops::replace(&mut canvas, &resized, 0, 0);
+    let mut pixmap = Pixmap::new(canvas.width(), canvas.height()).unwrap();
+    pixmap.data_mut().copy_from_slice(&canvas.into_raw());
+    pixmap
+}
+
+fn write_png(pixmap: &Pixmap, out: &mut dyn Write) -> Result<()> {
+    let png = pixmap.encode_png()?;
+    out.write_all(&png)?;
+    out.flush()?;
+    Ok(())
+}
+
+/// The advance of a text in pixels, with the first font of a family.
+fn advance(text: &str, font: &str, px: f32) -> f32 {
+    let db = fonts();
+    let id = db.query(&fontdb::Query { families: &[fontdb::Family::Name(font.into())], ..Default::default() });
+    let Some((Source::File(path), _)) = id.and_then(|id| db.face_source(id)) else { return text.chars().count() as f32 * px * 0.6 };
+    let Ok(data) = std::fs::read(path) else { return text.chars().count() as f32 * px * 0.6 };
+    let Some(face) = ttf_parser::Face::parse(&data, 0).ok() else { return text.chars().count() as f32 * px * 0.6 };
+    let upem = face.units_per_em() as f32;
+    text.chars()
+        .filter_map(|ch| face.glyph_index(ch))
+        .map(|id| face.glyph_hor_advance(id).unwrap_or(0) as f32 * px / upem)
+        .sum::<f32>()
+        + text.chars().filter(|c| face.glyph_index(*c).is_none()).count() as f32
+            * px
+            * 0.6
+}
+
+/// A badge as shields.io draws it: a rounded label and a coloured value.
+fn badge(label: &str, message: &str, color: &str, label_color: &str, cell: Cell, font: &str, cols: u32) -> Result<Pixmap> {
+    if !color.starts_with('#') || color.len() != 7 || !label_color.starts_with('#') || label_color.len() != 7 {
+        bail!("a colour is `#rrggbb`");
+    }
+    let h = cell.height;
+    let fs = (h as f32 * 0.62).round();
+    let pad = (h as f32 * 0.3).round();
+    // as wide as the text it covers, so that it lands on its cells
+    let width = cols * cell.width;
+    let lw = advance(label, font, fs).ceil();
+    let (lw, mw) = if message.is_empty() { (width as f32 - 2.0 * pad, 0.0) } else { (lw, (width as f32 - 2.0 * pad - lw).max(0.0)) };
+    let light = luminance(color) > 0.66;
+    let ink = if light { "#000" } else { "#fff" };
+    let mut svg = format!(
+        "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"{width}\" height=\"{h}\" viewBox=\"0 0 {width} {h}\">\
+<clipPath id=\"r\"><rect width=\"{width}\" height=\"{h}\" rx=\"{rx}\"/></clipPath>\
+<g clip-path=\"url(#r)\"><rect width=\"{width}\" height=\"{h}\" fill=\"{label_color}\"/>",
+        rx = (h as f32 * 0.18).round()
+    );
+    if mw > 0.0 {
+        svg += &format!("<rect x=\"{}\" width=\"{}\" height=\"{h}\" fill=\"{color}\"/>", pad + lw, width as f32 - pad - lw);
+    }
+    svg += &format!(
+        "<text x=\"{pad}\" y=\"{}\" dominant-baseline=\"central\" font-family=\"{font}\" font-size=\"{fs}\" font-weight=\"600\" fill=\"#fff\">{label}</text>",
+        h as f32 / 2.0
+    );
+    if mw > 0.0 {
+        svg += &format!(
+            "<text x=\"{}\" y=\"{}\" dominant-baseline=\"central\" font-family=\"{font}\" font-size=\"{fs}\" font-weight=\"600\" fill=\"{ink}\">{message}</text>",
+            pad + lw + (h as f32 * 0.25).round(),
+            h as f32 / 2.0
+        );
+    }
+    svg += "</g></svg>";
+    let mut options = Options::default();
+    options.fontdb = std::sync::Arc::new(fonts());
+    let tree = Tree::from_str(&svg, &options)?;
+    let mut pixmap = Pixmap::new(width, h).context("the badge has no size")?;
+    resvg::render(&tree, Transform::identity(), &mut pixmap.as_mut());
+    Ok(pixmap)
+}
+
+fn luminance(color: &str) -> f32 {
+    let channel = |at: usize| u32::from_str_radix(&color[at..at + 2], 16).unwrap_or(0) as f32 / 255.0;
+    0.2126 * channel(1) + 0.7152 * channel(3) + 0.0722 * channel(5)
+}
+

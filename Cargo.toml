@@ -1,0 +1,19 @@
+[package]
+name = "mdpage"
+version = "0.1.0"
+edition = "2024"
+description = "The pictures of a Markdown page for nvim: SVG logos, badges, any image format, as PNG of the size of terminal cells"
+license = "MIT"
+
+[dependencies]
+anyhow = "1"
+clap = { version = "4", features = ["derive"] }
+fontdb = "0.23"
+image = "0.25"
+resvg = "0.45"
+ttf-parser = "0.25"
+
+[profile.release]
+opt-level = 3
+lto = true
+strip = true
