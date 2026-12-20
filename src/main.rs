@@ -87,6 +87,34 @@ enum Command {
         #[arg(long)]
         width: Option<u32>,
     },
+    /// A heading as GitHub draws it: a bigger font on `rows` cells, a rule
+    /// under the first two levels, as wide as the page
+    Heading {
+        /// The text
+        #[arg(long)]
+        text: String,
+        /// 1 to 6
+        #[arg(long)]
+        level: u32,
+        /// Columns of the page
+        #[arg(long)]
+        cols: u32,
+        /// Rows it takes
+        #[arg(long)]
+        rows: u32,
+        /// The colour of the text, `#rrggbb`
+        #[arg(long, default_value = "#f0f6fc")]
+        color: String,
+        /// The colour behind, `#rrggbb` (the text of the line stays under it)
+        #[arg(long, default_value = "#0d1117")]
+        background: String,
+        /// The size of a terminal cell, in pixels
+        #[arg(long)]
+        cell: Cell,
+        /// The family of the font of the terminal
+        #[arg(long, default_value = "DejaVu Sans")]
+        font: String,
+    },
     /// A badge like the ones of shields.io, one cell tall, as wide as its text
     Badge {
         /// The left part
@@ -162,6 +190,19 @@ fn run(command: &Command, out: &mut dyn Write) -> Result<()> {
                 (h / cell.height as f64).ceil().max(1.0) as u32
             )?;
             Ok(())
+        }
+        Command::Heading {
+            text,
+            level,
+            cols,
+            rows,
+            cell,
+            color,
+            background,
+            font,
+        } => {
+            let pixmap = heading(text, *level, *cols, *rows, *cell, color, background, font)?;
+            write_png(&pixmap, out)
         }
         Command::Badge {
             label,
@@ -353,6 +394,47 @@ fn badge(
     options.fontdb = std::sync::Arc::new(fonts());
     let tree = Tree::from_str(&svg, &options)?;
     let mut pixmap = Pixmap::new(width, h).context("the badge has no size")?;
+    resvg::render(&tree, Transform::identity(), &mut pixmap.as_mut());
+    Ok(pixmap)
+}
+
+/// A heading: the text in a font as tall as its rows, with a rule under the
+/// first two levels.
+fn heading(
+    text: &str,
+    level: u32,
+    cols: u32,
+    rows: u32,
+    cell: Cell,
+    color: &str,
+    font: &str,
+    background: &str,
+) -> Result<Pixmap> {
+    let (width, height) = (cols * cell.width, rows * cell.height);
+    let factor = match level {
+        1 => 2.0,
+        2 => 1.5,
+        3 => 1.15,
+        _ => 1.0,
+    };
+    let fs = factor * cell.height as f32 * 0.78;
+    let baseline = height as f32 - (height as f64 - fs as f64).max(0.0) as f32 / 2.0 - fs * 0.2;
+    let rule = if level <= 2 {
+        format!(
+            "<rect x=\"0\" y=\"{}\" width=\"{width}\" height=\"1\" fill=\"#3d444d\"/>",
+            height - 1
+        )
+    } else {
+        String::new()
+    };
+    let back = format!("<rect width=\"{width}\" height=\"{height}\" fill=\"{background}\"/>");
+    let svg = format!(
+        "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"{width}\" height=\"{height}\">{back}{rule}<text x=\"0\" y=\"{baseline}\" font-family=\"{font}\" font-size=\"{fs}\" font-weight=\"700\" fill=\"{color}\">{text}</text></svg>"
+    );
+    let mut options = Options::default();
+    options.fontdb = std::sync::Arc::new(fonts());
+    let tree = Tree::from_str(&svg, &options)?;
+    let mut pixmap = Pixmap::new(width, height).context("the heading has no size")?;
     resvg::render(&tree, Transform::identity(), &mut pixmap.as_mut());
     Ok(pixmap)
 }
