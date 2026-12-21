@@ -443,16 +443,12 @@ impl<'request> Painter<'request> {
         let height = self.cell_height();
         let gap = px * 0.3;
         let radius = height * 0.2;
-        self.rect(x, y, lw + 2.0 * pad, height, "#555555", radius);
+        // the bold text comes out a little wider than measured: room for it
+        let slack = px * 0.2;
+        let label_box = lw + slack + 2.0 * pad;
+        self.rect(x, y, label_box, height, "#555555", radius);
         if mw > 0.0 {
-            self.rect(
-                x + lw + 2.0 * pad,
-                y,
-                mw + 2.0 * pad,
-                height,
-                colour,
-                radius,
-            );
+            self.rect(x + label_box, y, mw + 2.0 * pad, height, colour, radius);
         }
         let baseline = y + height / 2.0 + px * 0.36;
         self.text(
@@ -470,7 +466,7 @@ impl<'request> Painter<'request> {
         );
         if mw > 0.0 {
             self.text(
-                x + lw + 3.0 * pad,
+                x + label_box + pad,
                 baseline,
                 &Word::new(
                     message,
@@ -483,7 +479,7 @@ impl<'request> Painter<'request> {
                 "#ffffff",
             );
         }
-        lw + mw + if mw > 0.0 { 4.0 * pad } else { 2.0 * pad } + gap
+        lw + mw + slack + if mw > 0.0 { 4.0 * pad } else { 2.0 * pad } + gap
     }
 
     /// Badges side by side on a row, centred when their block is.
@@ -500,7 +496,8 @@ impl<'request> Painter<'request> {
                     } else {
                         self.text_width(message, self.request.font, Weight::Bold, lpx)
                     };
-                    lw + mw + if mw > 0.0 { 4.0 * pad } else { 2.0 * pad } + lpx * 0.3
+                    let slack = lpx * 0.2;
+                    lw + mw + slack + if mw > 0.0 { 4.0 * pad } else { 2.0 * pad } + lpx * 0.3
                 }
                 _ => 0.0,
             })
@@ -676,8 +673,8 @@ impl<'request> Painter<'request> {
         let px = self.font_size();
         // the cells: rows of texts
         let mut grid: Vec<Vec<Vec<Word>>> = Vec::new();
-        let mut bold_row = Vec::new();
-        let mut header = true;
+        // whether a row is the head of the table
+        let mut head_rows = Vec::new();
         let mut cell_events: Vec<Event> = Vec::new();
         for event in events {
             match event {
@@ -694,12 +691,15 @@ impl<'request> Painter<'request> {
                         row.push(cell);
                     }
                 }
-                Event::Start(Tag::TableHead) => header = true,
+                // (the head has no row of its own in the events)
+                Event::Start(Tag::TableHead) => {
+                    grid.push(Vec::new());
+                    head_rows.push(true);
+                }
                 Event::Start(Tag::TableRow) => {
                     grid.push(Vec::new());
-                    bold_row.push(header);
+                    head_rows.push(false);
                 }
-                Event::End(TagEnd::TableHead) => header = false,
                 _ => cell_events.push(event.clone()),
             }
         }
@@ -731,7 +731,7 @@ impl<'request> Painter<'request> {
         let h = self.cell_height();
         for (r, row) in grid.iter().enumerate() {
             let y = top + r as f32 * h;
-            if bold_row[r] {
+            if head_rows[r] {
                 self.rect(
                     0.0,
                     y + 1.0,
