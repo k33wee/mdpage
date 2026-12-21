@@ -9,19 +9,12 @@ rows, and gives the text of every row next to them. A buffer shows that text
 and scrolls like any buffer; the picture is placed over it and follows the
 scroll; `/` search, yank and `:g` work on the text underneath.
 
-```
-┌───────────────────────────────┬──────────────────────────────────────┐
-│ nvim: README.md               │ nvim: a buffer of the page's rows,   │
-│                               │ the pieces of the page over it:      │
-│ # anime-levisione             │                 [logo]               │
-│ [![CI](…badge.svg)](…)        │           anime-levisione            │
-│                               │        CI  version 0.9.0  license      │
-│ A keyboard-first anime …      │ A keyboard-first anime browser for …  │
-│ ```sh                         │ ┌──────────────────────────────────┐ │
-│ cargo install tui             │ │ cargo install tui                │ │
-│ ```                           │ └──────────────────────────────────┘ │
-└───────────────────────────────┴──────────────────────────────────────┘
-```
+![The buffer of a Markdown file in nvim, and the page mdpage draws of it in the other half of the kitty window](examples/docs/buffer-and-page.png)
+
+The file and its page, made for this README, are in [`examples/`](examples):
+`starlog.md` is drawn by `mdpage render`, and this is the whole of it:
+
+![The page mdpage draws of examples/starlog.md](examples/docs/page.png)
 
 ## What it draws
 
@@ -79,6 +72,12 @@ sequences, as above, work on any Neovim.
 
 `--background` is the colour behind the page: the `Normal` background of the
 editor, so that the buffer under the picture is not seen.
+
+To make the pictures of this README again (it needs Python 3 with Pillow):
+
+```
+python3 examples/make_example.py
+```
 
 ## One picture
 
