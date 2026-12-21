@@ -12,9 +12,7 @@ scroll; `/` search, yank and `:g` work on the text underneath.
 ![The buffer of a Markdown file in nvim, and the page mdpage draws of it in the other half of the kitty window](examples/docs/buffer-and-page.png)
 
 The file and its page, made for this README, are in [`examples/`](examples):
-`starlog.md` is drawn by `mdpage render`, and this is the whole of it:
-
-![The page mdpage draws of examples/starlog.md](examples/docs/page.png)
+`starlog.md` is drawn by `mdpage render`.
 
 ## What it draws
 
@@ -107,33 +105,6 @@ cargo install --locked --git https://github.com/k33wee/mdpage
 
 Rust 1.92 or newer. The text, the badges and the SVG files use the fonts of
 the system; `--font` and `--mono` are font families as `fc-list` names them.
-
-## Layout
-
-The code follows the [Google Rust style guide]. Every module is named after
-the type it holds, and `main.rs` only ties them together:
-
-| Module     | What it holds                                                       |
-| ---------- | ------------------------------------------------------------------- |
-| `cli`      | `Cli`, `Command`: the arguments, and what each asks for             |
-| `cell`     | `Cell`: the size of a terminal cell                                 |
-| `picture`  | pictures of any format as pixels, `Fit` into a rectangle of cells   |
-| `svg`      | the fonts of the system; an SVG document as pixels                  |
-| `png`      | a pixmap as PNG                                                     |
-| `text`     | the advance of a text in a font                                     |
-| `badge`    | `Badge`: a badge of shields.io                                      |
-| `heading`  | `Heading`: a heading as GitHub draws it                             |
-| `theme`    | `Theme`: the colours of the page                                    |
-| `request`  | `Request`: what is to be drawn                                      |
-| `inline`   | `Inline`: the words, spaces, pictures and badges of a block         |
-| `painter`  | `Painter`: the layout, row by row, and the SVG of every part        |
-| `page`     | `Page`: the pieces, the lines, the sources                          |
-
-```
-cargo fmt --check && cargo test && cargo clippy --all-targets
-```
-
-[Google Rust style guide]: https://google.github.io/styleguide/rustguide.html
 
 ## License
 

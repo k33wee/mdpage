@@ -132,7 +132,6 @@ def main():
         cwd=HERE.parent, check=True, stdout=subprocess.DEVNULL,
     )
     page, _ = page_pieces()
-    page.save(DOCS / "page.png")
     _, text = page_pieces()
     side_by_side(page, text)
 
