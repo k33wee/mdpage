@@ -51,6 +51,8 @@ pub struct Request<'a> {
     pub mono: &'a str,
     pub theme: Theme,
     pub max_picture_rows: u32,
+    /// For every line of the markdown, the line of the file it comes from (0 for none)
+    pub map: Vec<u32>,
 }
 
 /// What a picture of the page says about itself.
@@ -62,6 +64,8 @@ pub struct Page {
     pub total_rows: u32,
     /// The text of every row: the lines of the buffer.
     pub lines: Vec<String>,
+    /// For every row, the line of the file it shows (0 for none)
+    pub sources: Vec<u32>,
     pub width: u32,
     pub cell: (u32, u32),
 }
@@ -118,6 +122,9 @@ struct Painter<'a> {
     /// a marker waiting for the first line of its item
     marker: Option<String>,
     rows: f32,
+    /// the line of the markdown being drawn
+    source: u32,
+    row_sources: Vec<u32>,
 }
 
 fn fonts() -> &'static Database {
@@ -312,6 +319,8 @@ impl<'a> Painter<'a> {
             centered: false,
             marker: None,
             rows: 0.0,
+            source: 0,
+            row_sources: Vec::new(),
         }
     }
 
@@ -336,6 +345,9 @@ impl<'a> Painter<'a> {
     fn take_rows(&mut self, rows: u32) -> f32 {
         let y = self.rows * self.cell_height();
         self.rows += rows as f32;
+        for _ in 0..rows {
+            self.row_sources.push(self.source);
+        }
         y
     }
 
@@ -556,74 +568,111 @@ impl<'a> Painter<'a> {
         }
     }
 
-    /// A picture: fitted into the page, as many rows as it is tall.
-    fn picture(&mut self, picture: &Picture, max_width: f32) {
+    /// The pixels of a picture, as wide as asked (never more than its own
+    /// width, or a width the document asks for): the PNG and its size.
+    fn pixels(
+        &mut self,
+        picture: &Picture,
+        max_width: f32,
+        max_height: f32,
+    ) -> Option<(Vec<u8>, u32, u32)> {
         let path = if picture.path.starts_with('/') {
             picture.path.clone()
         } else {
             format!("{}/{}", self.request.base, picture.path)
         };
-        let data = match std::fs::read(&path) {
-            Ok(data) => data,
-            Err(_) => {
-                let text = format!(
-                    "[{}]",
-                    if picture.alt.is_empty() {
-                        picture.path.clone()
-                    } else {
-                        picture.alt.clone()
-                    }
-                );
-                let y = self.take_rows(1);
-                self.text(
-                    0.0,
-                    y + self.font_size(),
-                    &Word {
-                        text,
-                        style: Style::default(),
-                        space: false,
-                    },
-                    self.font_size(),
-                    self.request.theme.muted,
-                );
-                return;
-            }
-        };
-        let decoded = super::load_bytes(&data, &path).ok();
-        let Some(image) = decoded else { return };
-        let (iw, ih) = (image.width() as f32, image.height() as f64 as f32);
+        let data = std::fs::read(&path).ok()?;
+        let image = super::load_bytes(&data, &path).ok()?;
+        let (iw, ih) = (image.width() as f32, image.height() as f32);
         if iw <= 0.0 || ih <= 0.0 {
-            return;
+            return None;
         }
         let wanted = picture.width.map(|w| w as f32).unwrap_or(iw);
-        let max_height = self.request.max_picture_rows as f32 * self.cell_height();
         let scale = wanted.min(iw).min(max_width) / iw;
         let (w, h) = (
             ((iw * scale).round() as u32).max(1),
             ((ih * scale).round() as u32).max(1),
         );
-        let h = h.min(max_height as u32);
+        let h = (h as f32).min(max_height).max(1.0) as u32;
         let resized = image.resize_exact(w, h, image::imageops::FilterType::Lanczos3);
         let mut png = Vec::new();
-        if resized
+        resized
             .write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png)
-            .is_err()
-        {
+            .ok()?;
+        Some((png, w, h))
+    }
+
+    /// Pictures side by side on the page, as one row of them: together never
+    /// wider than the page, as many rows as the tallest.
+    fn pictures(&mut self, pictures: &[Picture], max_width: f32) {
+        let mut loaded = Vec::new();
+        for picture in pictures {
+            match self.pixels(
+                picture,
+                max_width,
+                self.request.max_picture_rows as f32 * self.cell_height(),
+            ) {
+                Some((png, w, h)) => loaded.push((
+                    png,
+                    w as f32,
+                    h as f32,
+                    picture.alt.clone(),
+                    picture.path.clone(),
+                )),
+                None => {
+                    let text = format!(
+                        "[{}]",
+                        if picture.alt.is_empty() {
+                            picture.path.clone()
+                        } else {
+                            picture.alt.clone()
+                        }
+                    );
+                    let y = self.take_rows(1);
+                    self.text(
+                        0.0,
+                        y + self.font_size(),
+                        &Word {
+                            text,
+                            style: Style::default(),
+                            space: false,
+                        },
+                        self.font_size(),
+                        self.request.theme.muted,
+                    );
+                }
+            }
+        }
+        if loaded.is_empty() {
             return;
         }
-        use base64::Engine;
-        let encoded = base64::engine::general_purpose::STANDARD.encode(&png);
-        let rows = ((h as f32) / self.cell_height()).ceil().max(1.0) as u32;
+        // together they fit the width: all of them as much smaller as needed
+        let gap = self.cell_height() as f32 * 0.6;
+        let total: f32 = loaded.iter().map(|p| p.1).sum::<f32>() + gap * (loaded.len() - 1) as f32;
+        let scale = if total > max_width {
+            max_width / total
+        } else {
+            1.0
+        };
+        let tallest = loaded.iter().map(|p| p.2 * scale).fold(0.0, f32::max);
+        let rows = ((tallest / self.cell_height()).ceil() as u32).max(1);
+        let width: f32 = total * scale;
         let y = self.take_rows(rows);
-        let x = if self.centered {
-            ((self.width() - w as f32) / 2.0).max(0.0)
+        let mut x = if self.centered {
+            ((self.width() - width) / 2.0).max(0.0)
         } else {
             0.0
         };
-        self.body.push_str(&format!(
-            "<image x=\"{x:.1}\" y=\"{y:.1}\" width=\"{w}\" height=\"{h}\" href=\"data:image/png;base64,{encoded}\"/>\n"
-        ));
-        let _ = self.put_line(self.rows as usize - rows as usize, String::new());
+        use base64::Engine;
+        for (png, w, h, alt, _) in &loaded {
+            let (w, h) = (w * scale, h * scale);
+            let encoded = base64::engine::general_purpose::STANDARD.encode(png);
+            self.body.push_str(&format!(
+                "<image x=\"{x:.1}\" y=\"{y:.1}\" width=\"{w:.0}\" height=\"{h:.0}\" href=\"data:image/png;base64,{encoded}\"/>\n"
+            ));
+            self.put_line(self.rows as usize - rows as usize, alt.clone());
+            x += w + gap;
+        }
     }
 
     /// A badge like shields.io draws it, one cell tall.
@@ -921,12 +970,25 @@ impl<'a> Painter<'a> {
 pub fn render(request: &Request) -> Result<Page> {
     let options =
         MdOptions::ENABLE_TABLES | MdOptions::ENABLE_STRIKETHROUGH | MdOptions::ENABLE_TASKLISTS;
+    let offsets: Vec<usize> = Parser::new_ext(request.markdown, options)
+        .into_offset_iter()
+        .map(|(_, range)| range.start)
+        .collect();
     let events: Vec<Event> = Parser::new_ext(request.markdown, options).collect();
     let mut p = Painter::new(request);
     let px = p.font_size();
     let page_width = p.width();
+    // the line of the markdown every block starts at
+    let mut starts = vec![0usize];
+    for (at, byte) in request.markdown.bytes().enumerate() {
+        if byte == b'\n' {
+            starts.push(at + 1);
+        }
+    }
     let mut index = 0;
     while index < events.len() {
+        let at = offsets[index];
+        p.source = starts.partition_point(|s| *s <= at) as u32;
         match &events[index] {
             Event::Start(Tag::Paragraph) => {
                 let end = events[index..]
@@ -936,12 +998,18 @@ pub fn render(request: &Request) -> Result<Page> {
                     .unwrap_or(events.len());
                 let items = inline(&events[index + 1..end]);
                 if items.iter().all(|i| matches!(i, Inline::Picture(_))) && !items.is_empty() {
-                    for item in &items {
-                        if let Inline::Picture(picture) = item {
-                            let indent = p.lists.len() as f32 * px * 1.4;
-                            p.picture(picture, page_width - indent);
-                        }
-                    }
+                    let indent = p.lists.len() as f32 * px * 1.4;
+                    let pictures: Vec<Picture> = items
+                        .iter()
+                        .filter_map(|i| {
+                            if let Inline::Picture(picture) = i {
+                                Some(picture.clone())
+                            } else {
+                                None
+                            }
+                        })
+                        .collect();
+                    p.pictures(&pictures, page_width - indent);
                 } else if items.iter().all(|i| matches!(i, Inline::Badge { .. }))
                     && !items.is_empty()
                 {
@@ -1069,9 +1137,18 @@ pub fn render(request: &Request) -> Result<Page> {
                     p.centered = true;
                 } else if html == "<!--/center-->" {
                     p.centered = false;
-                } else if let Some(picture) = picture_of(html) {
-                    p.picture(&picture, page_width);
-                    p.take_rows(1);
+                } else if html.contains("<img") {
+                    // the pictures of a line, side by side
+                    let pictures: Vec<Picture> = html
+                        .split('<')
+                        .filter(|part| part.starts_with("img"))
+                        .map(|part| picture_of(&format!("<{part}")))
+                        .flatten()
+                        .collect();
+                    if !pictures.is_empty() {
+                        p.pictures(&pictures, page_width);
+                        p.take_rows(1);
+                    }
                 } else if html.contains("<!--badge") {
                     let items = badge_list(html);
                     if !items.is_empty() {
@@ -1088,6 +1165,25 @@ pub fn render(request: &Request) -> Result<Page> {
     while p.lines.len() < p.rows as usize {
         p.lines.push(String::new());
     }
+    while p.row_sources.len() < p.rows as usize {
+        p.row_sources.push(0);
+    }
+    // the row says which line of the file it shows
+    let sources: Vec<u32> = p
+        .row_sources
+        .iter()
+        .map(|line| {
+            if *line == 0 || request.map.is_empty() {
+                *line
+            } else {
+                request
+                    .map
+                    .get((*line as usize).saturating_sub(1))
+                    .copied()
+                    .unwrap_or(0)
+            }
+        })
+        .collect();
     let total_rows = p.rows as u32;
     let rows_per_piece = request.rows_per_piece.max(1);
     let pieces_count = ((total_rows + rows_per_piece - 1) / rows_per_piece).max(1);
@@ -1113,6 +1209,7 @@ pub fn render(request: &Request) -> Result<Page> {
         pieces.push(pixmap.encode_png()?);
     }
     Ok(Page {
+        sources,
         pieces,
         rows_per_piece,
         total_rows,

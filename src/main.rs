@@ -119,6 +119,10 @@ enum Command {
         /// The most rows a picture takes
         #[arg(long, default_value_t = 30)]
         max_picture_rows: u32,
+        /// A file with, for every line of the Markdown, the line of the file it
+        /// comes from (so that a buffer of the file can be followed in the page)
+        #[arg(long)]
+        map: Option<String>,
     },
     /// A heading as GitHub draws it: a bigger font on `rows` cells, a rule
     /// under the first two levels, as wide as the page
@@ -234,6 +238,7 @@ fn run(command: &Command, out: &mut dyn Write) -> Result<()> {
             mono,
             background,
             max_picture_rows,
+            map,
         } => {
             let markdown =
                 String::from_utf8(read(file)?).with_context(|| format!("{file}: not UTF-8"))?;
@@ -254,6 +259,16 @@ fn run(command: &Command, out: &mut dyn Write) -> Result<()> {
                     ..Default::default()
                 },
                 max_picture_rows: *max_picture_rows,
+                map: map
+                    .as_ref()
+                    .map(|path| {
+                        std::fs::read_to_string(path)
+                            .unwrap_or_default()
+                            .lines()
+                            .filter_map(|l| l.trim().parse().ok())
+                            .collect()
+                    })
+                    .unwrap_or_default(),
             };
             let page = render::render(&request)?;
             for (index, piece) in page.pieces.iter().enumerate() {
@@ -265,6 +280,12 @@ fn run(command: &Command, out: &mut dyn Write) -> Result<()> {
                 text.push('\n');
             }
             std::fs::write(format!("{out}.txt"), text)?;
+            let mut map_text = String::new();
+            for line in &page.sources {
+                map_text.push_str(&line.to_string());
+                map_text.push('\n');
+            }
+            std::fs::write(format!("{out}.map"), map_text)?;
             std::fs::write(
                 format!("{out}.meta"),
                 format!(
