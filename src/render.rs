@@ -260,10 +260,13 @@ fn inline(events: &[Event]) -> Vec<Inline> {
                 }));
                 pending_space = true;
             }
-            Event::SoftBreak | Event::HardBreak => {
-                pending_space = false;
-                out.push(Inline::Break);
+            Event::SoftBreak => {
+                // a line of the file that ends inside a paragraph is a space
+                if !out.is_empty() {
+                    pending_space = true;
+                }
             }
+            Event::HardBreak => out.push(Inline::Break),
             Event::Html(html) | Event::InlineHtml(html) => {
                 if let Some(p) = picture_of(html) {
                     out.push(Inline::Picture(p));
@@ -297,6 +300,33 @@ fn badge_of(html: &str) -> Option<Inline> {
         message,
         colour,
     })
+}
+
+/// Whether an event is inline content (text of a block), not a block itself.
+fn is_inline(event: &Event) -> bool {
+    matches!(
+        event,
+        Event::Text(_)
+            | Event::Code(_)
+            | Event::SoftBreak
+            | Event::HardBreak
+            | Event::Html(_)
+            | Event::InlineHtml(_)
+    ) || matches!(
+        event,
+        Event::Start(
+            Tag::Emphasis | Tag::Strong | Tag::Strikethrough | Tag::Link { .. } | Tag::Image { .. }
+        )
+    ) || matches!(
+        event,
+        Event::End(
+            TagEnd::Emphasis
+                | TagEnd::Strong
+                | TagEnd::Strikethrough
+                | TagEnd::Link
+                | TagEnd::Image
+        )
+    )
 }
 
 /// The badges of a line of comments.
@@ -800,6 +830,54 @@ impl<'a> Painter<'a> {
         self.take_rows(1);
     }
 
+    /// The inline content of a block (a paragraph, or the text of a tight
+    /// list item, which comes without paragraph tags) as a paragraph, as
+    /// badges or as pictures.
+    fn flow(&mut self, events: &[Event]) {
+        let px = self.font_size();
+        let page_width = self.width();
+        let items = inline(events);
+        let items = inline(events);
+        if items.iter().all(|i| matches!(i, Inline::Picture(_))) && !items.is_empty() {
+            let indent = self.lists.len() as f32 * px * 1.4;
+            let pictures: Vec<Picture> = items
+                .iter()
+                .filter_map(|i| {
+                    if let Inline::Picture(picture) = i {
+                        Some(picture.clone())
+                    } else {
+                        None
+                    }
+                })
+                .collect();
+            self.pictures(&pictures, page_width - indent);
+        } else if items.iter().all(|i| matches!(i, Inline::Badge { .. })) && !items.is_empty() {
+            self.badges(items);
+        } else {
+            let words: Vec<Word> = items
+                .iter()
+                .filter_map(|i| {
+                    if let Inline::Word(w) = i {
+                        Some(w.clone())
+                    } else {
+                        None
+                    }
+                })
+                .collect();
+            let indent = self.lists.len() as f32 * px * 1.4;
+            let marker = self.marker.take();
+            let muted = false;
+            self.paragraph(
+                words,
+                indent + (if self.quote_depth > 0 { px * 0.8 } else { 0.0 }),
+                page_width - indent - px,
+                px,
+                marker,
+                muted,
+            );
+        }
+    }
+
     fn heading(&mut self, events: &[Event], level: HeadingLevel) {
         let factor = match level {
             HeadingLevel::H1 => 2.0,
@@ -1020,47 +1098,7 @@ pub fn render(request: &Request) -> Result<Page> {
                     .position(|e| matches!(e, Event::End(TagEnd::Paragraph)))
                     .map(|n| index + n)
                     .unwrap_or(events.len());
-                let items = inline(&events[index + 1..end]);
-                if items.iter().all(|i| matches!(i, Inline::Picture(_))) && !items.is_empty() {
-                    let indent = p.lists.len() as f32 * px * 1.4;
-                    let pictures: Vec<Picture> = items
-                        .iter()
-                        .filter_map(|i| {
-                            if let Inline::Picture(picture) = i {
-                                Some(picture.clone())
-                            } else {
-                                None
-                            }
-                        })
-                        .collect();
-                    p.pictures(&pictures, page_width - indent);
-                } else if items.iter().all(|i| matches!(i, Inline::Badge { .. }))
-                    && !items.is_empty()
-                {
-                    p.badges(items);
-                } else {
-                    let words: Vec<Word> = items
-                        .iter()
-                        .filter_map(|i| {
-                            if let Inline::Word(w) = i {
-                                Some(w.clone())
-                            } else {
-                                None
-                            }
-                        })
-                        .collect();
-                    let indent = p.lists.len() as f32 * px * 1.4;
-                    let marker = p.marker.take();
-                    let muted = false;
-                    p.paragraph(
-                        words,
-                        indent + (if p.quote_depth > 0 { px * 0.8 } else { 0.0 }),
-                        page_width - indent - px,
-                        px,
-                        marker,
-                        muted,
-                    );
-                }
+                p.flow(&events[index + 1..end]);
                 index = end + 1;
             }
             Event::Start(Tag::Heading { level, .. }) => {
@@ -1181,8 +1219,21 @@ pub fn render(request: &Request) -> Result<Page> {
                 }
                 index += 1;
             }
-            _ => {
-                index += 1;
+            other => {
+                // the text of a tight list item: a paragraph without its tags
+                if is_inline(other) {
+                    let mut end = index;
+                    while end < events.len() && is_inline(&events[end]) {
+                        end += 1;
+                    }
+                    p.flow(&events[index..end]);
+                    index = end;
+                } else {
+                    if let Event::TaskListMarker(checked) = other {
+                        p.marker = Some(if *checked { "[x]" } else { "[ ]" }.to_string());
+                    }
+                    index += 1;
+                }
             }
         }
     }
