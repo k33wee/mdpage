@@ -112,7 +112,8 @@ struct List {
 
 struct Painter<'a> {
     request: &'a Request<'a>,
-    body: String,
+    /// the SVG of the page, by the rows it covers: (first row, row after the last, the SVG)
+    body: Vec<(u32, u32, String)>,
     lines: Vec<String>,
     widths: HashMap<(String, bool, u32, String), f32>,
     lists: Vec<List>,
@@ -310,7 +311,7 @@ impl<'a> Painter<'a> {
     fn new(request: &'a Request<'a>) -> Self {
         Self {
             request,
-            body: String::new(),
+            body: Vec::new(),
             lines: Vec::new(),
             widths: HashMap::new(),
             lists: Vec::new(),
@@ -351,8 +352,24 @@ impl<'a> Painter<'a> {
         y
     }
 
+    /// The rows a span of the page covers.
+    fn rows_of(&self, from: f32, to: f32) -> (u32, u32) {
+        let h = self.cell_height();
+        (
+            (from / h).floor().max(0.0) as u32,
+            ((to / h).ceil() as u32).max(1),
+        )
+    }
+
+    /// A piece of SVG, with the rows it covers: a piece of the page holds
+    /// only what is in its rows.
+    fn note(&mut self, from: f32, to: f32, svg: String) {
+        let (a, b) = self.rows_of(from, to);
+        self.body.push((a, b, svg));
+    }
+
     fn rect(&mut self, x: f32, y: f32, width: f32, height: f32, fill: &str, radius: f32) {
-        self.body.push_str(&format!(
+        self.note(y, y + height, format!(
             "<rect x=\"{x:.1}\" y=\"{y:.1}\" width=\"{width:.1}\" height=\"{height:.1}\" rx=\"{radius:.1}\" fill=\"{fill}\"/>\n"
         ));
     }
@@ -439,7 +456,7 @@ impl<'a> Painter<'a> {
                 4.0,
             );
         }
-        self.body.push_str(&format!(
+        self.note(y - px, y + px * 0.3, format!(
             "<text x=\"{x:.1}\" y=\"{y:.1}\" font-family=\"{}\" font-size=\"{px:.1}\" font-weight=\"{weight}\"{style}{strike} fill=\"{colour}\">{}</text>\n",
             escape(family),
             escape(&word.text)
@@ -667,7 +684,7 @@ impl<'a> Painter<'a> {
         for (png, w, h, alt, _) in &loaded {
             let (w, h) = (w * scale, h * scale);
             let encoded = base64::engine::general_purpose::STANDARD.encode(png);
-            self.body.push_str(&format!(
+            self.note(y, y + h, format!(
                 "<image x=\"{x:.1}\" y=\"{y:.1}\" width=\"{w:.0}\" height=\"{h:.0}\" href=\"data:image/png;base64,{encoded}\"/>\n"
             ));
             self.put_line(self.rows as usize - rows as usize, alt.clone());
@@ -1189,24 +1206,49 @@ pub fn render(request: &Request) -> Result<Page> {
     let pieces_count = ((total_rows + rows_per_piece - 1) / rows_per_piece).max(1);
     let mut pieces = Vec::new();
     let background = &request.theme.background;
+    let fontdb = Arc::new(fonts().clone());
     for piece in 0..pieces_count {
-        let offset = piece as f32 * rows_per_piece as f32 * p.cell_height();
+        let first = piece * rows_per_piece;
+        let last = (first + rows_per_piece).min(total_rows.max(1));
+        let offset = first as f32 * p.cell_height();
         let neg = -offset;
-        let height =
-            (total_rows - piece * rows_per_piece).min(rows_per_piece) as f32 * p.cell_height();
+        let height = (last - first) as f32 * p.cell_height();
+        let body: String = p
+            .body
+            .iter()
+            .filter(|(a, b, _)| *a < last && *b > first)
+            .map(|(_, _, svg)| svg.as_str())
+            .collect::<Vec<&str>>()
+            .join("\n");
         let svg = format!(
-            "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"{}\" height=\"{height:.0}\"><rect width=\"{}\" height=\"{height:.0}\" fill=\"{background}\"/><g transform=\"translate(0,{neg:.0})\">\n{}\n</g></svg>",
+            "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"{}\" height=\"{height:.0}\"><rect width=\"{}\" height=\"{height:.0}\" fill=\"{background}\"/><g transform=\"translate(0,{neg:.0})\">\n{body}\n</g></svg>",
             request.cols * request.cell.0,
             request.cols * request.cell.0,
-            p.body
         );
         let mut options = Options::default();
-        options.fontdb = Arc::new(fonts().clone());
+        options.fontdb = fontdb.clone();
         let tree = Tree::from_str(&svg, &options).with_context(|| "the page cannot be drawn")?;
         let mut pixmap = Pixmap::new(request.cols * request.cell.0, height as u32)
             .context("the page has no size")?;
         resvg::render(&tree, Transform::identity(), &mut pixmap.as_mut());
-        pieces.push(pixmap.encode_png()?);
+        // (smaller pieces: less to send to the terminal)
+        use image::{
+            ImageEncoder, codecs::png::CompressionType, codecs::png::FilterType,
+            codecs::png::PngEncoder,
+        };
+        let mut png = Vec::new();
+        PngEncoder::new_with_quality(
+            &mut std::io::Cursor::new(&mut png),
+            CompressionType::Best,
+            FilterType::Adaptive,
+        )
+        .write_image(
+            pixmap.data(),
+            pixmap.width(),
+            pixmap.height(),
+            image::ExtendedColorType::Rgba8,
+        )?;
+        pieces.push(png);
     }
     Ok(Page {
         sources,
