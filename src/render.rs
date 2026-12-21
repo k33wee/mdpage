@@ -832,6 +832,11 @@ impl<'a> Painter<'a> {
         }
         let mut plain = String::new();
         for word in &words {
+            if word.space {
+                cursor += self.text_width(" ", self.request.font, true, px);
+                plain.push(' ');
+                continue;
+            }
             cursor += self.text(cursor, y + px * 1.0, word, px, self.request.theme.text);
             plain.push_str(&word.text);
         }
@@ -888,30 +893,32 @@ impl<'a> Painter<'a> {
         // the cells: rows of texts
         let mut grid: Vec<Vec<Vec<Word>>> = Vec::new();
         let mut bold_row = Vec::new();
-        let mut words: Vec<Word> = Vec::new();
         let mut header = true;
         let mut cell_done = false;
+        let mut cell_events: Vec<Event> = Vec::new();
         for event in events {
             match event {
+                Event::Start(Tag::TableCell) => cell_events.clear(),
+                Event::End(TagEnd::TableCell) => {
+                    // the words of the cell, spaces included
+                    let mut cell: Vec<Word> = Vec::new();
+                    for item in inline(&cell_events) {
+                        if let Inline::Word(w) = item {
+                            cell.push(w);
+                        }
+                    }
+                    if let Some(row) = grid.last_mut() {
+                        row.push(cell);
+                    }
+                    cell_done = true;
+                }
                 Event::Start(Tag::TableHead) => header = true,
                 Event::Start(Tag::TableRow) => {
                     grid.push(Vec::new());
                     bold_row.push(header);
                 }
-                Event::End(TagEnd::TableCell) => {
-                    if let Some(row) = grid.last_mut() {
-                        row.push(std::mem::take(&mut words));
-                    }
-                    cell_done = true;
-                }
                 Event::End(TagEnd::TableHead) => header = false,
-                _ => {
-                    for item in inline(std::slice::from_ref(event)) {
-                        if let Inline::Word(w) = item {
-                            words.push(w);
-                        }
-                    }
-                }
+                _ => cell_events.push(event.clone()),
             }
         }
         let _ = cell_done;
